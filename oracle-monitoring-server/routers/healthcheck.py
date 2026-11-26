@@ -265,10 +265,41 @@ def _analyze_report_rule_based(report: dict, prev_report: dict = None) -> str:
     if sec:
         ora_errors = {}
         total_ora_cnt = 0
+        pattern_flags = set()
+        agg_seen = False
         for d in sec.get("data", []):
             if d.get("error") or not d.get("rows"):
                 continue
             cols, rows = d["columns"], d["rows"]
+            # Aggregation entry (CODE / CNT / LAST_SEEN) built from the 30-day
+            # v$diag_alert_ext group-by query: counts are exact, not sampled.
+            code_i = _col_idx(cols, "CODE")
+            cnt_i = _col_idx(cols, "CNT")
+            if code_i >= 0 and cnt_i >= 0:
+                agg_seen = True
+                last_i = _col_idx(cols, "LAST_SEEN")
+                for r in rows:
+                    code = str(r[code_i]) if code_i < len(r) and r[code_i] else ""
+                    cnt = r[cnt_i] if cnt_i < len(r) else 0
+                    if code and isinstance(cnt, (int, float)):
+                        total_ora_cnt += int(cnt)
+                        if code not in ora_errors:
+                            ora_errors[code] = {"count": 0, "dates": set()}
+                        ora_errors[code]["count"] += int(cnt)
+                        if last_i >= 0 and last_i < len(r) and r[last_i]:
+                            ora_errors[code]["dates"].add(str(r[last_i])[:10])
+                continue
+            # Non-ORA critical patterns that only appear as plain text
+            for r in rows:
+                joined = " ".join(str(x) for x in r if x is not None).upper()
+                if "CHECKPOINT NOT COMPLETE" in joined:
+                    pattern_flags.add("checkpoint")
+                if "CANNOT ALLOCATE NEW LOG" in joined:
+                    pattern_flags.add("alloclog")
+            if agg_seen:
+                # Exact 30-day counts already came from the aggregation entry;
+                # detail rows are only for pattern detection, do not recount.
+                continue
             msg_i = _col_idx(cols, "ERROR") if _col_idx(cols, "ERROR") >= 0 else _col_idx(cols, "MESSAGE_TEXT")
             where_i = _col_idx(cols, "WHERE") if _col_idx(cols, "WHERE") >= 0 else _col_idx(cols, "LOG_TIME")
 
@@ -321,6 +352,11 @@ def _analyze_report_rule_based(report: dict, prev_report: dict = None) -> str:
                 warnings.append(f"Alert Log ORA- 에러 발생 내역 (최근 30일 총 {total_ora_cnt}건): {'; '.join(warn_ora)}")
         else:
             goods.append("최근 30일간 Alert Log 내 ORA- 심각 에러 발생 기록 없음 (정상)")
+
+        if "alloclog" in pattern_flags:
+            issues.append("Alert Log 'Cannot allocate new log' 감지 (최근 30일) — 아카이브 지연/Redo 공간 문제로 세션 대기 위험")
+        if "checkpoint" in pattern_flags:
+            warnings.append("Alert Log 'Checkpoint not complete' 감지 (최근 30일) — Redo 로그 크기 또는 개수 부족 가능")
 
     # ── 10b) Backup (RMAN) ──
     sec = sec_map.get("backup")
@@ -581,17 +617,43 @@ def _analyze_report_rule_based(report: dict, prev_report: dict = None) -> str:
                     if max(counts) >= 20:
                         warnings.append(f"시간당 Redo 로그 스위치 최대 {int(max(counts))}회 — Redo 로그 크기 증설 검토 (Checkpoint not complete 위험)")
 
-    # ── 11) Listener ──
+    # ── 11) Listener (TNS errors, last 30 days) ──
     sec = sec_map.get("listener")
     if sec:
-        has_data = False
+        tns_errors = {}
+        total_tns = 0
         for d in sec.get("data", []):
-            if d.get("error"):
+            if d.get("error") or not d.get("rows"):
                 continue
-            if d.get("rows"):
-                has_data = True
-        if has_data:
-            goods.append("Listener/Network 정상 동작 확인")
+            cols, rows = d["columns"], d["rows"]
+            code_i = _col_idx(cols, "CODE")
+            cnt_i = _col_idx(cols, "CNT")
+            if code_i >= 0 and cnt_i >= 0:
+                last_i = _col_idx(cols, "LAST_SEEN")
+                for r in rows:
+                    code = str(r[code_i]) if code_i < len(r) and r[code_i] else ""
+                    cnt = r[cnt_i] if cnt_i < len(r) else 0
+                    if code and isinstance(cnt, (int, float)):
+                        total_tns += int(cnt)
+                        entry = tns_errors.setdefault(code, {"count": 0, "last": ""})
+                        entry["count"] += int(cnt)
+                        if last_i >= 0 and last_i < len(r) and r[last_i]:
+                            entry["last"] = str(r[last_i])[:16]
+        if total_tns > 0:
+            crit_tns, warn_tns = [], []
+            for code, info in tns_errors.items():
+                label = f"{code} {info['count']}건(최근 {info['last']})"
+                if code in ("TNS-12541", "TNS-12547", "TNS-12537", "TNS-12571"):
+                    crit_tns.append(label)
+                else:
+                    warn_tns.append(label)
+            if crit_tns:
+                issues.append(f"리스너 치명 오류 (최근 30일): {'; '.join(crit_tns)} — 리스너 기동/연결 상태 확인 필요")
+            if warn_tns:
+                warnings.append(f"리스너 TNS 오류 (최근 30일 총 {total_tns}건): {'; '.join(warn_tns)}")
+        else:
+            goods.append("최근 30일간 리스너 TNS 오류 없음")
+        lines.append("리스너 판정 기준: DB ADR(v$diag_alert_ext)의 TNS 기록 — OS의 listener.log 파일 자체는 SQL 조회 범위 밖입니다")
 
     # ── Build summary ──
     # Determine overall severity
@@ -699,6 +761,14 @@ def _analyze_report_rule_based(report: dict, prev_report: dict = None) -> str:
             solutions.append("• [Data Guard]: v$archive_dest_status의 오류와 네트워크/아카이브 전송 상태를 확인하고, GAP은 FAL 또는 수동 등록으로 해소하세요.")
         elif "Redo 로그 스위치" in item_str:
             solutions.append("• [Redo 크기]: 시간당 스위치가 잦으면 Redo 로그 파일 크기를 키우세요(예: 50MB -> 200MB). 그룹 추가/교체는 체크포인트 완료를 확인하며 순차로 진행합니다.")
+        elif "Cannot allocate new log" in item_str or "Checkpoint not complete" in item_str:
+            solutions.append("• [체크포인트/로그 할당]: 아카이브가 밀려 있으면 FRA 공간과 아카이버 상태를 먼저 확인하고, 반복되면 Redo 로그 크기와 그룹 수를 늘리세요.")
+        elif "TNS-12541" in item_str:
+            solutions.append("• [리스너 무응답]: DB 서버에서 'lsnrctl status'로 리스너 기동과 서비스 등록을 확인하세요. OS의 listener.log 파일도 함께 확인합니다.")
+        elif "TNS-12514" in item_str:
+            solutions.append("• [서비스 미등록]: 리스너에 서비스가 등록되지 않은 경우입니다. local_listener 파라미터와 PMON 등록 상태를 확인하고 'ALTER SYSTEM REGISTER;'를 검토하세요.")
+        elif "TNS-" in item_str:
+            solutions.append("• [리스너 오류]: 반복되는 TNS 코드의 발생 시각 패턴을 보고 방화벽/네트워크/리스너 재시작 이력과 대조하세요. OS의 listener.log 원본 확인이 필요할 수 있습니다.")
 
     if solutions:
         parts.append("【 💡 권고 조치 방안 및 해결 가이드 】")
@@ -1389,14 +1459,36 @@ def run_health_check():
            ORDER BY 1"""
     ])
 
-    # === 24) Alert Log (Recent Errors) ===
-    # User requested query on x$dbgalertext
-    alert_sql_x = """SELECT to_char(ORIGINATING_TIMESTAMP, 'YYYY-MM-DD') "Where",
-                            substr(replace(MESSAGE_TEXT, chr(10), ' '), 1, 300) "Error"
-                     FROM x$dbgalertext
-                     WHERE ORIGINATING_TIMESTAMP > (sysdate - 30)
-                       AND MESSAGE_TEXT LIKE '%ORA-%'
-                     ORDER BY ORIGINATING_TIMESTAMP"""
+    # === 24) Alert Log (last 30 days: aggregation + critical detail) ===
+    # 1) Exact per-code counts for the last 30 days from the DB ADR view.
+    #    Group-by keeps this bounded even when the alert log is large.
+    alert_agg_sql = """SELECT * FROM (
+                           SELECT regexp_substr(message_text, 'ORA-[0-9]+') AS code,
+                                  count(*) AS cnt,
+                                  to_char(min(originating_timestamp),'YYYY-MM-DD') AS first_seen,
+                                  to_char(max(originating_timestamp),'YYYY-MM-DD') AS last_seen
+                           FROM v$diag_alert_ext
+                           WHERE originating_timestamp > systimestamp - 30
+                             AND message_text LIKE '%ORA-%'
+                           GROUP BY regexp_substr(message_text, 'ORA-[0-9]+')
+                           ORDER BY cnt DESC
+                       ) WHERE ROWNUM <= 20"""
+    res_alert_agg = _safe_query(alert_agg_sql)
+    if res_alert_agg.get("error"):
+        res_alert_agg = {"columns": ["CODE", "CNT", "FIRST_SEEN", "LAST_SEEN"], "rows": []}
+
+    # 2) Detail rows: ORA- errors plus non-ORA critical patterns
+    #    (Checkpoint not complete / Cannot allocate new log), newest first, capped.
+    alert_sql_x = """SELECT * FROM (
+                         SELECT to_char(ORIGINATING_TIMESTAMP, 'YYYY-MM-DD') "Where",
+                                substr(replace(MESSAGE_TEXT, chr(10), ' '), 1, 300) "Error"
+                         FROM x$dbgalertext
+                         WHERE ORIGINATING_TIMESTAMP > (sysdate - 30)
+                           AND (MESSAGE_TEXT LIKE '%ORA-%'
+                                OR MESSAGE_TEXT LIKE '%Checkpoint not complete%'
+                                OR upper(MESSAGE_TEXT) LIKE '%CANNOT ALLOCATE NEW LOG%')
+                         ORDER BY ORIGINATING_TIMESTAMP DESC
+                     ) WHERE ROWNUM <= 500"""
 
     res_alert = _safe_query(alert_sql_x)
     if res_alert.get("error"):
@@ -1404,16 +1496,21 @@ def run_health_check():
                              SELECT to_char(ORIGINATING_TIMESTAMP, 'YYYY-MM-DD') "Where",
                                     substr(replace(MESSAGE_TEXT, chr(10), ' '), 1, 300) "Error"
                              FROM v$diag_alert_ext
-                             WHERE MESSAGE_TEXT LIKE '%ORA-%'
+                             WHERE ORIGINATING_TIMESTAMP > systimestamp - 30
+                               AND (MESSAGE_TEXT LIKE '%ORA-%'
+                                    OR MESSAGE_TEXT LIKE '%Checkpoint not complete%'
+                                    OR upper(MESSAGE_TEXT) LIKE '%CANNOT ALLOCATE NEW LOG%')
                              ORDER BY record_id DESC
-                         ) WHERE ROWNUM <= 50"""
+                         ) WHERE ROWNUM <= 500"""
         res_alert = _safe_query(alert_sql_v)
         if res_alert.get("error"):
             res_alert = {"columns": ["Where", "Error"], "rows": []}
 
-    # NOTE: res_alert is already a query result dict, so it must be attached
-    # directly. Passing it to add() would treat the dict as a SQL string and
-    # the alert-log detail rows would be lost to the fallback path.
+    # NOTE: res_alert / res_alert_agg are already query result dicts, so they
+    # must be attached directly. Passing them to add() would treat a dict as
+    # a SQL string and the rows would be lost to the fallback path.
+    # Order matters: the aggregation entry comes before the detail entry so
+    # the summary analyzer uses the exact counts and does not recount details.
     if _cancel_event.is_set():
         report["sections"].append({
             "title": "Alert Log (Recent Errors)", "id": "alertlog",
@@ -1423,7 +1520,7 @@ def run_health_check():
         diag_res = _safe_query("SELECT name, value FROM v$diag_info ORDER BY name")
         report["sections"].append({
             "title": "Alert Log (Recent Errors)", "id": "alertlog",
-            "data": [diag_res, res_alert]
+            "data": [diag_res, res_alert_agg, res_alert]
         })
 
     # === 12) Listener / Network ===
@@ -1434,14 +1531,27 @@ def run_health_check():
            WHERE wait_class = 'Network'
            GROUP BY event
            ORDER BY total_wait_s DESC""",
-        # 2) Recent TNS errors (fast scan using record_id DESC)
+        # 2) TNS error counts by code, last 30 days (listener log judgement)
+        """SELECT * FROM (
+               SELECT regexp_substr(message_text, 'TNS-[0-9]+') AS code,
+                      count(*) AS cnt,
+                      to_char(min(originating_timestamp),'YYYY-MM-DD') AS first_seen,
+                      to_char(max(originating_timestamp),'YYYY-MM-DD HH24:MI:SS') AS last_seen
+               FROM v$diag_alert_ext
+               WHERE originating_timestamp > systimestamp - 30
+                 AND message_text LIKE '%TNS-%'
+               GROUP BY regexp_substr(message_text, 'TNS-[0-9]+')
+               ORDER BY cnt DESC
+           ) WHERE ROWNUM <= 20""",
+        # 3) Recent TNS error details, last 30 days
         """SELECT * FROM (
                SELECT to_char(originating_timestamp, 'YYYY-MM-DD HH24:MI:SS') AS log_time,
                       substr(replace(message_text, chr(10), ' '), 1, 200) AS error_text
                FROM v$diag_alert_ext
-               WHERE message_text LIKE '%TNS-%'
+               WHERE originating_timestamp > systimestamp - 30
+                 AND message_text LIKE '%TNS-%'
                ORDER BY record_id DESC
-           ) WHERE ROWNUM <= 20"""
+           ) WHERE ROWNUM <= 30"""
     ])
 
     if _cancel_event.is_set():

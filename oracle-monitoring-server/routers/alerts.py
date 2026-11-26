@@ -37,6 +37,7 @@ async def get_alerts():
                    message_text as msg
             from v$diag_alert_ext
             where message_text like '%TNS-%'
+              and originating_timestamp > systimestamp - 30
             order by record_id desc
         ) where rownum <= 20
     """
@@ -51,11 +52,12 @@ async def get_alerts():
                    message_text as msg
             from v$diag_alert_ext
             where message_text like '%ORA-%'
+              and originating_timestamp > systimestamp - 30
             order by record_id desc
         ) where rownum <= 20
     """
     for r in try_query(ora_q):
-        sev = "CRITICAL" if "ORA-00600" in str(r[1]) or "ORA-07445" in str(r[1]) else "WARNING"
+        sev = "CRITICAL" if any(c in str(r[1]) for c in ("ORA-00600", "ORA-07445", "ORA-00257", "ORA-01578")) else "WARNING"
         alerts.append({"id": alert_id, "time": str(r[0]), "severity": sev, "message": str(r[1]), "source": "Database"})
         alert_id += 1
 
