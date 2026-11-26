@@ -448,6 +448,139 @@ def _analyze_report_rule_based(report: dict, prev_report: dict = None) -> str:
             if soon:
                 warnings.append(f"비밀번호 만료 30일 이내 계정 {len(soon)}개: {', '.join(soon[:5])}")
 
+    # ── 12) [P2] Undo ──
+    sec = sec_map.get("undo")
+    if sec:
+        for d in sec.get("data", []):
+            if d.get("error") or not d.get("rows"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            ss_i = _col_idx(cols, "SSOLDER_CNT")
+            ns_i = _col_idx(cols, "NOSPACE_CNT")
+            mq_i = _col_idx(cols, "MAX_QUERY_LEN_SEC")
+            if ss_i >= 0 and rows:
+                r = rows[0]
+                ssolder = r[ss_i] if ss_i < len(r) else 0
+                nospace = r[ns_i] if ns_i >= 0 and ns_i < len(r) else 0
+                maxq = r[mq_i] if mq_i >= 0 and mq_i < len(r) else 0
+                lines.append(f"Undo(24h): ORA-01555 발생 {ssolder}건 / 공간부족 {nospace}건 / 최장 쿼리 {maxq}초")
+                if isinstance(nospace, (int, float)) and nospace > 0:
+                    issues.append(f"Undo 공간 부족 오류 {int(nospace)}건 (최근 24시간) — UNDO 테이블스페이스 확장 필요")
+                if isinstance(ssolder, (int, float)) and ssolder > 0:
+                    warnings.append(f"ORA-01555(Snapshot too old) {int(ssolder)}건 (최근 24시간) — UNDO_RETENTION 확인 필요")
+
+    # ── 13) [P2] Scheduler Jobs ──
+    sec = sec_map.get("jobs")
+    if sec:
+        for d in sec.get("data", []):
+            if d.get("error") or not d.get("rows"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            err_i = _col_idx(cols, "ERR_NO")
+            cnt_i = _col_idx(cols, "JOB_CNT")
+            br_i = _col_idx(cols, "BROKEN")
+            st_i = _col_idx(cols, "STATE")
+            if err_i >= 0:
+                warnings.append(f"스케줄러 잡 실패 {len(rows)}건 (최근 7일) — 실패 잡 로그 확인 필요")
+            elif cnt_i >= 0 and st_i >= 0:
+                for r in rows:
+                    if str(r[st_i]).upper() == "BROKEN":
+                        cnt = r[cnt_i] if cnt_i < len(r) else 0
+                        issues.append(f"BROKEN 상태 스케줄러 잡 {cnt}개")
+            elif br_i >= 0:
+                warnings.append(f"구형 DBMS_JOB 중 BROKEN/실패 잡 {len(rows)}건")
+
+    # ── 14) [P2] Sequences ──
+    sec = sec_map.get("sequences")
+    if sec:
+        for d in sec.get("data", []):
+            if d.get("error"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            if not rows:
+                goods.append("고갈 임박(70% 이상) 시퀀스 없음")
+                continue
+            pct_i = _col_idx(cols, "USED_PCT")
+            nm_i = _col_idx(cols, "SEQUENCE_NAME")
+            crit, warn = [], []
+            for r in rows:
+                pct = r[pct_i] if pct_i >= 0 and pct_i < len(r) else 0
+                name = r[nm_i] if nm_i >= 0 and nm_i < len(r) else "?"
+                if isinstance(pct, (int, float)) and pct >= 90:
+                    crit.append(f"{name}({pct}%)")
+                else:
+                    warn.append(f"{name}({pct}%)")
+            if crit:
+                issues.append(f"시퀀스 고갈 임박 {len(crit)}개: {', '.join(crit[:5])} — MAXVALUE 도달 시 INSERT 불가 (ORA-08004)")
+            if warn:
+                warnings.append(f"시퀀스 사용률 70% 이상 {len(warn)}개: {', '.join(warn[:5])}")
+
+    # ── 15) [P2] Stale Statistics ──
+    sec = sec_map.get("stats")
+    if sec:
+        for d in sec.get("data", []):
+            if d.get("error") or not d.get("rows"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            sc_i = _col_idx(cols, "STALE_CNT")
+            if sc_i >= 0:
+                total_stale = sum(r[sc_i] for r in rows if sc_i < len(r) and isinstance(r[sc_i], (int, float)))
+                if total_stale > 0:
+                    warnings.append(f"오래된(stale) 테이블 통계 {int(total_stale)}건 — 실행계획 급변 위험, 통계 수집 필요")
+                else:
+                    goods.append("stale 테이블 통계 없음")
+
+    # ── 16) [P2] Block Corruption ──
+    sec = sec_map.get("corruption")
+    if sec:
+        for d in sec.get("data", []):
+            if d.get("error"):
+                continue
+            rows = d.get("rows", [])
+            if rows:
+                issues.append(f"블록 손상 {len(rows)}건 감지 (v$database_block_corruption) — RMAN 백업 검증 및 복구 계획 필요")
+            else:
+                goods.append("블록 손상 기록 없음")
+
+    # ── 17) [P2] Data Guard ──
+    sec = sec_map.get("dataguard")
+    if sec:
+        any_data = False
+        for d in sec.get("data", []):
+            if d.get("error") or not d.get("rows"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            gap_i = _col_idx(cols, "LOW_SEQUENCE#")
+            nm_i = _col_idx(cols, "NAME")
+            val_i = _col_idx(cols, "VALUE")
+            if gap_i >= 0:
+                any_data = True
+                issues.append(f"Data Guard 아카이브 GAP {len(rows)}건 — 스탠바이 적용 누락 구간 존재")
+            elif nm_i >= 0 and val_i >= 0:
+                for r in rows:
+                    name = str(r[nm_i]) if nm_i < len(r) else ""
+                    val = str(r[val_i]) if val_i < len(r) and r[val_i] is not None else ""
+                    if "lag" in name.lower() and val and val not in ("+00 00:00:00", "0 seconds"):
+                        any_data = True
+                        warnings.append(f"Data Guard {name}: {val}")
+        if not any_data:
+            lines.append("Data Guard: 지연/GAP 지표 없음 (미구성 DB 포함)")
+
+    # ── 18) [P2] Redo Log Switch ──
+    sec = sec_map.get("redo")
+    if sec:
+        for d in sec.get("data", []):
+            if d.get("error") or not d.get("rows"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            sw_i = _col_idx(cols, "SWITCH_CNT")
+            if sw_i >= 0:
+                counts = [r[sw_i] for r in rows if sw_i < len(r) and isinstance(r[sw_i], (int, float))]
+                if counts:
+                    lines.append(f"Redo 스위치(24h): 총 {int(sum(counts))}회 / 시간당 최대 {int(max(counts))}회")
+                    if max(counts) >= 20:
+                        warnings.append(f"시간당 Redo 로그 스위치 최대 {int(max(counts))}회 — Redo 로그 크기 증설 검토 (Checkpoint not complete 위험)")
+
     # ── 11) Listener ──
     sec = sec_map.get("listener")
     if sec:
@@ -552,6 +685,20 @@ def _analyze_report_rule_based(report: dict, prev_report: dict = None) -> str:
             solutions.append("• [리소스 한계]: processes/sessions 파라미터 증설을 검토하고, 애플리케이션 커넥션 누수(미반환 커넥션)가 없는지 먼저 확인하세요.")
         elif "비밀번호 만료" in item_str:
             solutions.append("• [계정 만료]: 업무 중단 전에 'ALTER USER ... IDENTIFIED BY ...;'로 비밀번호를 변경하거나 프로파일의 PASSWORD_LIFE_TIME을 확인하세요. 앱 계정은 변경 시 접속 설정도 함께 갱신해야 합니다.")
+        elif "Undo 공간 부족" in item_str:
+            solutions.append("• [UNDO 확장]: UNDO 테이블스페이스에 데이터파일을 추가하고 UNDO_RETENTION을 최장 쿼리 시간보다 길게 잡으세요.")
+        elif "스케줄러 잡" in item_str or "DBMS_JOB" in item_str:
+            solutions.append("• [잡 실패]: dba_scheduler_job_run_details의 ADDITIONAL_INFO에서 실패 원인을 확인하세요. BROKEN 잡은 원인 제거 후 DBMS_SCHEDULER.ENABLE로 재활성화합니다.")
+        elif "시퀀스" in item_str:
+            solutions.append("• [시퀀스 고갈]: MAXVALUE를 상향하거나 NOCACHE 남발/비정상 대량 INSERT가 없는지 확인하세요. 변경 시 애플리케이션 영향(자리수 등)을 먼저 확인합니다.")
+        elif "stale" in item_str or "오래된(stale)" in item_str:
+            solutions.append("• [통계 수집]: DBMS_STATS.GATHER_SCHEMA_STATS(OPTIONS=>'GATHER STALE')로 stale 통계부터 수집하고, 핵심 테이블은 실행계획 변화를 모니터링하세요.")
+        elif "블록 손상" in item_str:
+            solutions.append("• [블록 손상]: 손상 파일/블록을 특정하고 RMAN BLOCKRECOVER 또는 백업 복구를 계획하세요. 하드웨어/스토리지 오류 여부도 함께 확인합니다.")
+        elif "Data Guard" in item_str:
+            solutions.append("• [Data Guard]: v$archive_dest_status의 오류와 네트워크/아카이브 전송 상태를 확인하고, GAP은 FAL 또는 수동 등록으로 해소하세요.")
+        elif "Redo 로그 스위치" in item_str:
+            solutions.append("• [Redo 크기]: 시간당 스위치가 잦으면 Redo 로그 파일 크기를 키우세요(예: 50MB -> 200MB). 그룹 추가/교체는 체크포인트 완료를 확인하며 순차로 진행합니다.")
 
     if solutions:
         parts.append("【 💡 권고 조치 방안 및 해결 가이드 】")
@@ -1140,7 +1287,109 @@ def run_health_check():
            ) WHERE ROWNUM <= 30"""
     ])
 
-    # === 16) Alert Log (Recent Errors) ===
+    # === 17) [P2] Undo Status (last 24h + current extents) ===
+    add("Undo Status", "undo", [
+        """SELECT sum(ssolderrcnt) AS ssolder_cnt,
+                  sum(nospaceerrcnt) AS nospace_cnt,
+                  max(maxquerylen) AS max_query_len_sec,
+                  sum(unxpstealcnt) AS unxpsteal_cnt,
+                  sum(expstealcnt) AS expsteal_cnt
+           FROM v$undostat
+           WHERE begin_time > sysdate - 1""",
+        """SELECT tablespace_name, status, count(*) AS extent_cnt,
+                  round(sum(bytes)/1024/1024,1) AS mb
+           FROM dba_undo_extents
+           GROUP BY tablespace_name, status
+           ORDER BY tablespace_name, status""",
+        """SELECT name, value FROM v$parameter
+           WHERE name IN ('undo_tablespace','undo_retention','undo_management')
+           ORDER BY name"""
+    ])
+
+    # === 18) [P2] Scheduler Job Failures ===
+    add("Scheduler Jobs", "jobs", [
+        """SELECT * FROM (
+               SELECT job_name,
+                      status,
+                      to_char(actual_start_date,'YYYY-MM-DD HH24:MI:SS') AS start_time,
+                      error# AS err_no,
+                      substr(additional_info,1,200) AS info
+               FROM dba_scheduler_job_run_details
+               WHERE status = 'FAILED'
+                 AND actual_start_date > systimestamp - 7
+               ORDER BY actual_start_date DESC
+           ) WHERE ROWNUM <= 20""",
+        """SELECT state, count(*) AS job_cnt
+           FROM dba_scheduler_jobs
+           GROUP BY state
+           ORDER BY state""",
+        """SELECT job, schema_user, broken, failures,
+                  substr(what,1,120) AS what
+           FROM dba_jobs
+           WHERE broken = 'Y' OR failures > 0
+           ORDER BY failures DESC"""
+    ])
+
+    # === 19) [P2] Sequence Exhaustion (>= 70% of MAXVALUE, non-cycling) ===
+    add("Sequences", "sequences", [
+        """SELECT * FROM (
+               SELECT sequence_owner AS owner, sequence_name,
+                      max_value, last_number,
+                      round(last_number / NULLIF(max_value,0) * 100, 1) AS used_pct,
+                      cache_size, cycle_flag
+               FROM dba_sequences
+               WHERE cycle_flag = 'N'
+                 AND max_value > 0
+                 AND last_number / NULLIF(max_value,0) >= 0.7
+               ORDER BY used_pct DESC
+           ) WHERE ROWNUM <= 30"""
+    ])
+
+    # === 20) [P2] Stale Statistics (application schemas) ===
+    add("Stale Statistics", "stats", [
+        """SELECT owner, count(*) AS stale_cnt
+           FROM dba_tab_statistics
+           WHERE stale_stats = 'YES'
+             AND owner NOT IN ('SYS','SYSTEM','SYSMAN','DBSNMP','XDB','MDSYS','CTXSYS','WMSYS','ORDSYS','ORDDATA','OUTLN','APPQOSSYS','AUDSYS','GSMADMIN_INTERNAL','LBACSYS','OJVMSYS','REMOTE_SCHEDULER_AGENT')
+           GROUP BY owner
+           ORDER BY stale_cnt DESC"""
+    ])
+
+    # === 21) [P2] Block Corruption ===
+    add("Block Corruption", "corruption", [
+        """SELECT * FROM (
+               SELECT file#, block#, blocks, corruption_type, corruption_change#
+               FROM v$database_block_corruption
+               ORDER BY file#, block#
+           ) WHERE ROWNUM <= 30"""
+    ])
+
+    # === 22) [P2] Data Guard Lag / Gap ===
+    add("Data Guard", "dataguard", [
+        """SELECT name, value, unit, time_computed
+           FROM v$dataguard_stats
+           ORDER BY name""",
+        """SELECT thread#, low_sequence#, high_sequence#
+           FROM v$archive_gap
+           ORDER BY thread#"""
+    ])
+
+    # === 23) [P2] Redo Logs / Switch Rate ===
+    add("Redo Logs", "redo", [
+        """SELECT group#, thread#, sequence#,
+                  round(bytes/1024/1024,0) AS bytes_mb,
+                  members, archived, status
+           FROM v$log
+           ORDER BY thread#, group#""",
+        """SELECT to_char(first_time,'YYYY-MM-DD HH24') AS hour,
+                  count(*) AS switch_cnt
+           FROM v$log_history
+           WHERE first_time > sysdate - 1
+           GROUP BY to_char(first_time,'YYYY-MM-DD HH24')
+           ORDER BY 1"""
+    ])
+
+    # === 24) Alert Log (Recent Errors) ===
     # User requested query on x$dbgalertext
     alert_sql_x = """SELECT to_char(ORIGINATING_TIMESTAMP, 'YYYY-MM-DD') "Where",
                             substr(replace(MESSAGE_TEXT, chr(10), ' '), 1, 300) "Error"
