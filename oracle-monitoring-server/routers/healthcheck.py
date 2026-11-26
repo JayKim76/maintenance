@@ -294,6 +294,18 @@ def _analyze_report_rule_based(report: dict, prev_report: dict = None) -> str:
                 dates_str = f"발생일: {', '.join(dates_list[:3])}" if dates_list else ""
                 if code in ["ORA-00600", "ORA-07445", "ORA-00603"]:
                     crit_ora.append(f"{code} {info['count']}건({dates_str} - 오라클 내부 버그/패치 필요)")
+                elif code in ["ORA-00257"]:
+                    crit_ora.append(f"{code} {info['count']}건({dates_str} - 아카이버 정지, FRA/아카이브 목적지 공간 확인 필요)")
+                elif code in ["ORA-01578"]:
+                    crit_ora.append(f"{code} {info['count']}건({dates_str} - 데이터 블록 손상 의심, 백업 검증 필요)")
+                elif code in ["ORA-04031"]:
+                    warn_ora.append(f"{code} {info['count']}건({dates_str} - Shared Pool 메모리 부족)")
+                elif code in ["ORA-04030"]:
+                    warn_ora.append(f"{code} {info['count']}건({dates_str} - PGA/OS 메모리 부족)")
+                elif code in ["ORA-00060"]:
+                    warn_ora.append(f"{code} {info['count']}건({dates_str} - 데드락 발생)")
+                elif code in ["ORA-00020"]:
+                    warn_ora.append(f"{code} {info['count']}건({dates_str} - 최대 프로세스 수 초과, 접속 불가 발생)")
                 elif code in ["ORA-01555"]:
                     warn_ora.append(f"{code} {info['count']}건({dates_str} - UNDO_RETENTION 또는 UNDO 공간 부족)")
                 elif code in ["ORA-01653", "ORA-01652", "ORA-01654"]:
@@ -309,6 +321,132 @@ def _analyze_report_rule_based(report: dict, prev_report: dict = None) -> str:
                 warnings.append(f"Alert Log ORA- 에러 발생 내역 (최근 30일 총 {total_ora_cnt}건): {'; '.join(warn_ora)}")
         else:
             goods.append("최근 30일간 Alert Log 내 ORA- 심각 에러 발생 기록 없음 (정상)")
+
+    # ── 10b) Backup (RMAN) ──
+    sec = sec_map.get("backup")
+    if sec:
+        latest_seen = False
+        for d in sec.get("data", []):
+            if d.get("error") or not d.get("rows"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            st_i = _col_idx(cols, "STATUS")
+            ty_i = _col_idx(cols, "INPUT_TYPE")
+            tm_i = _col_idx(cols, "START_TIME")
+            if st_i < 0:
+                continue
+            latest_seen = True
+            latest = rows[0]
+            status = str(latest[st_i]) if st_i < len(latest) else ""
+            btype = latest[ty_i] if ty_i >= 0 and ty_i < len(latest) else "?"
+            btime = latest[tm_i] if tm_i >= 0 and tm_i < len(latest) else ""
+            failed_cnt = sum(1 for r in rows if st_i < len(r) and "FAILED" in str(r[st_i]).upper())
+            lines.append(f"최근 백업: {btype} / {status} / {btime}")
+            if "FAILED" in status.upper():
+                issues.append(f"최근 RMAN 백업 실패 ({btype}, {btime}) — 백업 로그 확인 필요")
+            elif "ERROR" in status.upper():
+                warnings.append(f"최근 RMAN 백업이 오류와 함께 완료됨 ({btype}, {btime})")
+            else:
+                goods.append(f"최근 RMAN 백업 정상 완료 ({btype})")
+            if failed_cnt > 1:
+                warnings.append(f"조회된 백업 이력 중 실패 {failed_cnt}건")
+        if not latest_seen:
+            warnings.append("RMAN 백업 이력이 확인되지 않음 — 백업 수행 여부 확인 필요")
+
+    # ── 10c) FRA / Archive ──
+    sec = sec_map.get("fra")
+    if sec:
+        for d in sec.get("data", []):
+            if d.get("error") or not d.get("rows"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            pct_i = _col_idx(cols, "USED_PCT")
+            err_i = _col_idx(cols, "ERROR")
+            st_i = _col_idx(cols, "STATUS")
+            nm_i = _col_idx(cols, "NAME")
+            if nm_i == -1:
+                nm_i = _col_idx(cols, "DEST_NAME")
+            if pct_i >= 0:
+                for r in rows:
+                    pct = r[pct_i] if pct_i < len(r) else 0
+                    name = r[nm_i] if nm_i >= 0 and nm_i < len(r) else "FRA"
+                    lines.append(f"FRA 사용률: {pct}% ({name})")
+                    if isinstance(pct, (int, float)) and pct >= 95:
+                        issues.append(f"FRA 사용률 {pct}% — ORA-00257(아카이버 정지) 임박")
+                    elif isinstance(pct, (int, float)) and pct >= 85:
+                        warnings.append(f"FRA 사용률 {pct}%로 높음")
+            elif err_i >= 0 or st_i >= 0:
+                for r in rows:
+                    err = r[err_i] if err_i >= 0 and err_i < len(r) else None
+                    st = str(r[st_i]) if st_i >= 0 and st_i < len(r) else ""
+                    name = r[nm_i] if nm_i >= 0 and nm_i < len(r) else "?"
+                    if err:
+                        issues.append(f"아카이브 목적지 오류 ({name}): {err}")
+                    elif st and st.upper() not in ("VALID", "INACTIVE"):
+                        warnings.append(f"아카이브 목적지 상태 이상 ({name}: {st})")
+
+    # ── 10d) Invalid Objects / Unusable Indexes ──
+    sec = sec_map.get("invalid")
+    if sec:
+        for d in sec.get("data", []):
+            if d.get("error") or not d.get("rows"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            cnt_i = _col_idx(cols, "INVALID_CNT")
+            un_i = _col_idx(cols, "UNUSABLE_CNT")
+            if cnt_i >= 0:
+                total_invalid = sum(r[cnt_i] for r in rows if cnt_i < len(r) and isinstance(r[cnt_i], (int, float)))
+                if total_invalid > 0:
+                    warnings.append(f"INVALID 객체 {int(total_invalid)}건 — 재컴파일 또는 원인 확인 필요")
+                else:
+                    goods.append("INVALID 객체 없음")
+            if un_i >= 0:
+                total_unusable = sum(r[un_i] for r in rows if un_i < len(r) and isinstance(r[un_i], (int, float)))
+                if total_unusable > 0:
+                    issues.append(f"UNUSABLE 인덱스 {int(total_unusable)}건 — 인덱스 리빌드 필요 (ORA-01502 위험)")
+
+    # ── 10e) Resource Limit ──
+    sec = sec_map.get("resource")
+    if sec:
+        for d in sec.get("data", []):
+            if d.get("error") or not d.get("rows"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            pct_i = _col_idx(cols, "MAX_PCT")
+            nm_i = _col_idx(cols, "RESOURCE_NAME")
+            for r in rows:
+                pct = r[pct_i] if pct_i >= 0 and pct_i < len(r) else None
+                name = r[nm_i] if nm_i >= 0 and nm_i < len(r) else "?"
+                if isinstance(pct, (int, float)):
+                    if pct >= 90:
+                        issues.append(f"리소스 한계 임박: {name} 최대 사용률 {pct}% (ORA-00020 위험)")
+                    elif pct >= 80:
+                        warnings.append(f"리소스 사용률 높음: {name} 최대 {pct}%")
+
+    # ── 10f) Account Expiry ──
+    sec = sec_map.get("accounts")
+    if sec:
+        for d in sec.get("data", []):
+            if d.get("error"):
+                continue
+            cols, rows = d["columns"], d["rows"]
+            if not rows:
+                goods.append("만료 임박(90일 이내) 계정 없음")
+                continue
+            un_i = _col_idx(cols, "USERNAME")
+            dl_i = _col_idx(cols, "DAYS_LEFT")
+            expired, soon = [], []
+            for r in rows:
+                uname = r[un_i] if un_i >= 0 and un_i < len(r) else "?"
+                days = r[dl_i] if dl_i >= 0 and dl_i < len(r) else None
+                if isinstance(days, (int, float)) and days < 0:
+                    expired.append(uname)
+                elif isinstance(days, (int, float)) and days <= 30:
+                    soon.append(uname)
+            if expired:
+                issues.append(f"비밀번호 만료된 계정 {len(expired)}개: {', '.join(expired[:5])} — 앱 접속 중단 위험")
+            if soon:
+                warnings.append(f"비밀번호 만료 30일 이내 계정 {len(soon)}개: {', '.join(soon[:5])}")
 
     # ── 11) Listener ──
     sec = sec_map.get("listener")
@@ -402,6 +540,18 @@ def _analyze_report_rule_based(report: dict, prev_report: dict = None) -> str:
             solutions.append("• [공간 부족 에러]: 해당 테이블스페이스/Temp 영역의 데이터파일 용량을 확장하세요.")
         elif "ORA-00600" in item_str or "ORA-07445" in item_str:
             solutions.append("• [오라클 내부 버그]: ORA-00600/07445는 오라클 내부 오류입니다. Trace 파일을 수집하여 Oracle Patch 적용 및 기술지원을 요청하세요.")
+        elif "RMAN 백업" in item_str:
+            solutions.append("• [백업 실패]: RMAN 백업 로그에서 실패 원인을 확인하고, FRA 공간 부족이면 아카이브 정리 후 백업을 재수행하세요. 복구 가능 여부는 백업 성공으로만 보장됩니다.")
+        elif "FRA 사용률" in item_str or "아카이브 목적지" in item_str:
+            solutions.append("• [FRA/아카이브]: 보존기간이 지난 아카이브 로그를 RMAN으로 삭제하거나 FRA(space_limit)를 증설하세요. 방치하면 ORA-00257로 전체 세션이 멈춥니다.")
+        elif "UNUSABLE" in item_str:
+            solutions.append("• [인덱스 리빌드]: 'ALTER INDEX ... REBUILD;'로 UNUSABLE 인덱스를 복구하세요. 파티션 인덱스는 해당 파티션만 리빌드하면 됩니다.")
+        elif "INVALID 객체" in item_str:
+            solutions.append("• [객체 재컴파일]: '?/rdbms/admin/utlrp.sql' 실행 또는 'ALTER ... COMPILE;'로 INVALID 객체를 재컴파일하고, 실패 객체는 의존성/권한 원인을 확인하세요.")
+        elif "리소스 한계" in item_str or "리소스 사용률" in item_str:
+            solutions.append("• [리소스 한계]: processes/sessions 파라미터 증설을 검토하고, 애플리케이션 커넥션 누수(미반환 커넥션)가 없는지 먼저 확인하세요.")
+        elif "비밀번호 만료" in item_str:
+            solutions.append("• [계정 만료]: 업무 중단 전에 'ALTER USER ... IDENTIFIED BY ...;'로 비밀번호를 변경하거나 프로파일의 PASSWORD_LIFE_TIME을 확인하세요. 앱 계정은 변경 시 접속 설정도 함께 갱신해야 합니다.")
 
     if solutions:
         parts.append("【 💡 권고 조치 방안 및 해결 가이드 】")
@@ -797,7 +947,7 @@ def run_health_check():
         """SELECT * FROM (
                SELECT event, total_waits,
                       round(time_waited/100,2) AS time_waited_s,
-                      round(average_wait/1000,2) AS avg_wait_ms, wait_class
+                      round(average_wait*10,2) AS avg_wait_ms, wait_class
                FROM v$system_event WHERE wait_class <> 'Idle'
                ORDER BY time_waited DESC
            ) WHERE ROWNUM <= 20"""
@@ -849,6 +999,29 @@ def run_health_check():
                FROM dba_free_space
                GROUP BY tablespace_name
            ) b ON a.tablespace_name = b.tablespace_name
+           ORDER BY max_used_pct DESC NULLS LAST""",
+        # Temp tablespaces live in dba_temp_files, not dba_data_files,
+        # so they were missing from this section entirely.
+        """SELECT a.tablespace_name,
+                  round(a.total_mb, 2) AS total_mb,
+                  round(a.max_mb, 2) AS max_mb,
+                  round((a.total_mb - NVL(b.free_mb,0)), 2) AS used_mb,
+                  round(NVL(b.free_mb,0), 2) AS free_mb,
+                  round((a.max_mb - (a.total_mb - NVL(b.free_mb,0))), 2) AS max_free_mb,
+                  round(((a.total_mb - NVL(b.free_mb,0)) / NULLIF(a.total_mb,0))*100, 2) AS used_pct,
+                  round(((a.total_mb - NVL(b.free_mb,0)) / NULLIF(a.max_mb,0))*100, 2) AS max_used_pct
+           FROM (
+               SELECT tablespace_name,
+                      sum(bytes)/1024/1024 AS total_mb,
+                      sum(CASE WHEN autoextensible = 'YES' AND maxbytes > bytes THEN maxbytes ELSE bytes END)/1024/1024 AS max_mb
+               FROM dba_temp_files
+               GROUP BY tablespace_name
+           ) a
+           LEFT JOIN (
+               SELECT tablespace_name, sum(bytes)/1024/1024 AS free_mb
+               FROM dba_temp_free_space
+               GROUP BY tablespace_name
+           ) b ON a.tablespace_name = b.tablespace_name
            ORDER BY max_used_pct DESC NULLS LAST"""
     ])
 
@@ -888,7 +1061,86 @@ def run_health_check():
            FROM v$asm_diskgroup"""
     ])
 
-    # === 11) Alert Log (Recent Errors) ===
+    # === 11) [P1] RMAN Backup Status ===
+    add("RMAN Backup Status", "backup", [
+        """SELECT * FROM (
+               SELECT input_type, status,
+                      to_char(start_time,'YYYY-MM-DD HH24:MI:SS') AS start_time,
+                      to_char(end_time,'YYYY-MM-DD HH24:MI:SS') AS end_time,
+                      round(elapsed_seconds,0) AS elapsed_sec,
+                      round(output_bytes/1024/1024/1024,2) AS output_gb
+               FROM v$rman_backup_job_details
+               ORDER BY session_key DESC
+           ) WHERE ROWNUM <= 10"""
+    ])
+
+    # === 12) [P1] FRA / Archive Destination ===
+    add("FRA / Archive", "fra", [
+        """SELECT name,
+                  round(space_limit/1024/1024,0) AS space_limit_mb,
+                  round(space_used/1024/1024,0) AS space_used_mb,
+                  round(space_used/NULLIF(space_limit,0)*100,1) AS used_pct,
+                  round(space_reclaimable/1024/1024,0) AS reclaimable_mb,
+                  number_of_files AS file_count
+           FROM v$recovery_file_dest""",
+        """SELECT dest_name, status, destination, error
+           FROM v$archive_dest_status
+           WHERE dest_name LIKE 'LOG_ARCHIVE_DEST%'
+             AND status <> 'INACTIVE'""",
+        """SELECT count(*) AS arch_cnt_24h,
+                  round(sum(blocks*block_size)/1024/1024,0) AS arch_mb_24h
+           FROM v$archived_log
+           WHERE completion_time > sysdate - 1
+             AND deleted = 'NO'"""
+    ])
+
+    # === 13) [P1] Invalid Objects / Unusable Indexes ===
+    add("Invalid Objects / Unusable Indexes", "invalid", [
+        """SELECT owner, object_type, count(*) AS invalid_cnt
+           FROM dba_objects
+           WHERE status = 'INVALID'
+           GROUP BY owner, object_type
+           ORDER BY invalid_cnt DESC""",
+        """SELECT * FROM (
+               SELECT owner, object_type, object_name, status
+               FROM dba_objects
+               WHERE status = 'INVALID'
+               ORDER BY owner, object_type, object_name
+           ) WHERE ROWNUM <= 30""",
+        """SELECT 'INDEX' AS src, count(*) AS unusable_cnt FROM dba_indexes WHERE status = 'UNUSABLE'
+           UNION ALL
+           SELECT 'INDEX PARTITION', count(*) FROM dba_ind_partitions WHERE status = 'UNUSABLE'
+           UNION ALL
+           SELECT 'INDEX SUBPARTITION', count(*) FROM dba_ind_subpartitions WHERE status = 'UNUSABLE'"""
+    ])
+
+    # === 14) [P1] Resource Limit ===
+    add("Resource Limit", "resource", [
+        """SELECT resource_name,
+                  current_utilization AS current_util,
+                  max_utilization AS max_util,
+                  initial_allocation, limit_value,
+                  CASE WHEN limit_value NOT IN ('0','UNLIMITED')
+                       THEN round(max_utilization / NULLIF(to_number(limit_value),0) * 100, 1)
+                  END AS max_pct
+           FROM v$resource_limit
+           ORDER BY max_pct DESC NULLS LAST"""
+    ])
+
+    # === 15) [P1] Account Expiry (within 90 days or already expired) ===
+    add("Account Expiry", "accounts", [
+        """SELECT * FROM (
+               SELECT username, account_status,
+                      to_char(expiry_date,'YYYY-MM-DD') AS expiry_date,
+                      round(expiry_date - sysdate, 0) AS days_left
+               FROM dba_users
+               WHERE expiry_date IS NOT NULL
+                 AND expiry_date < sysdate + 90
+               ORDER BY expiry_date
+           ) WHERE ROWNUM <= 30"""
+    ])
+
+    # === 16) Alert Log (Recent Errors) ===
     # User requested query on x$dbgalertext
     alert_sql_x = """SELECT to_char(ORIGINATING_TIMESTAMP, 'YYYY-MM-DD') "Where",
                             substr(replace(MESSAGE_TEXT, chr(10), ' '), 1, 300) "Error"
@@ -910,10 +1162,20 @@ def run_health_check():
         if res_alert.get("error"):
             res_alert = {"columns": ["Where", "Error"], "rows": []}
 
-    add("Alert Log (Recent Errors)", "alertlog", [
-        "SELECT name, value FROM v$diag_info ORDER BY name",
-        res_alert
-    ])
+    # NOTE: res_alert is already a query result dict, so it must be attached
+    # directly. Passing it to add() would treat the dict as a SQL string and
+    # the alert-log detail rows would be lost to the fallback path.
+    if _cancel_event.is_set():
+        report["sections"].append({
+            "title": "Alert Log (Recent Errors)", "id": "alertlog",
+            "data": [{"columns": [], "rows": [], "error": "Cancelled"}]
+        })
+    else:
+        diag_res = _safe_query("SELECT name, value FROM v$diag_info ORDER BY name")
+        report["sections"].append({
+            "title": "Alert Log (Recent Errors)", "id": "alertlog",
+            "data": [diag_res, res_alert]
+        })
 
     # === 12) Listener / Network ===
     add("Listener / Network", "listener", [
